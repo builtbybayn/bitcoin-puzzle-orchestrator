@@ -10,7 +10,7 @@ import express from 'express';
 import sqlite3 from 'sqlite3';
 import fs from 'fs';
 import { execFile } from 'child_process';
-import crypto from 'crypto'; // Native Node.js crypto for secure grid generation
+import { createEntropySource } from './qrng.js';
 import http from 'http';
 import https from 'https';
 
@@ -37,6 +37,9 @@ const WINNER_PATH = process.env.WINNER_PATH ||
 // after each completed chunk. Leave these blank to disable the feature.
 const PORTFOLIO_STATUS_URL = process.env.PORTFOLIO_STATUS_URL;
 const PORTFOLIO_STATUS_TOKEN = process.env.PORTFOLIO_STATUS_TOKEN;
+
+// ENTROPY SOURCE (Local crypto.randomBytes by default, or pooled LfD QRNG when QUANTUM_RNG=1)
+const entropySource = createEntropySource();
 
 // --- PUZZLE CONFIGURATION (Puzzle #71) ---
 const PUZZLE_START = BigInt("0x400000000000000000");
@@ -86,13 +89,13 @@ app.use((req, res, next) => {
 });
 
 // --- HELPER: Random Range Generator (GRID SNAPPED) ---
-function generateRandomRange() {
+async function generateRandomRange() {
     const totalSpace = PUZZLE_END - PUZZLE_START;
     const totalSlots = totalSpace / CHUNK_SIZE; // How many 1.1T blocks fit?
 
     // 1. Generate a random "Slot Number" (Index)
-    // We use crypto to get a random index between 0 and totalSlots
-    const buffer = crypto.randomBytes(8);
+    // Uses LfD QRNG when QUANTUM_RNG=1, with automatic fallback to Node.js crypto.
+    const { buffer, source } = await entropySource.getRandomBytes(8);
     const randomHex = buffer.toString('hex');
     let randomIndex = BigInt("0x" + randomHex);
 
@@ -109,7 +112,7 @@ function generateRandomRange() {
     // Cap at end of puzzle
     if (newEnd > PUZZLE_END) newEnd = PUZZLE_END;
 
-    return { start: newStart, end: newEnd };
+    return { start: newStart, end: newEnd, rngSource: source };
 }
 
 // --- API: WAKE RIG ---
@@ -135,22 +138,25 @@ app.get('/work', (req, res) => {
     // 1. Recover dropped work (Older than 30 mins)
     db.get(`SELECT * FROM ranges WHERE status = 'PROCESSING' AND started_at < ? LIMIT 1`, [timeoutCutoff], (err, row) => {
         if (row) {
-            assignJob(row, workerIp, res);
+            assignJob(row, workerIp, res, 'recovered');
         } else {
             // 2. Generate NEW Random Work (Recursive Retry Loop)
-            tryAssignNewJob(workerIp, res, 0);
+            tryAssignNewJob(workerIp, res, 0).catch((assignErr) => {
+                console.error('[WORK] Unexpected error assigning job:', assignErr);
+                if (!res.headersSent) res.status(500).send("Server Error");
+            });
         }
     });
 });
 
 // Helper function to handle collisions recursively
-function tryAssignNewJob(workerIp, res, attempts) {
+async function tryAssignNewJob(workerIp, res, attempts) {
     if (attempts > 10) {
         console.error("CRITICAL: Too many collisions. DB might be full?");
         return res.status(500).send("Server Busy");
     }
 
-    const range = generateRandomRange();
+    const range = await generateRandomRange();
 
     // STRICT INSERT (No "OR IGNORE") - We want to catch the error
     db.run(`INSERT INTO ranges (start_hex, end_hex, assigned_to, started_at) VALUES (?, ?, ?, ?)`,
@@ -161,7 +167,11 @@ function tryAssignNewJob(workerIp, res, attempts) {
                 // Log it and try again immediately.
                 if (err.message.includes("UNIQUE constraint failed") || err.code === 'SQLITE_CONSTRAINT') {
                     console.log(`[COLLISION] Slot already mined. Retrying... (Attempt ${attempts + 1})`);
-                    return tryAssignNewJob(workerIp, res, attempts + 1);
+                    tryAssignNewJob(workerIp, res, attempts + 1).catch((retryErr) => {
+                        console.error('[WORK] Unexpected error on retry:', retryErr);
+                        if (!res.headersSent) res.status(500).send("Server Error");
+                    });
+                    return;
                 }
                 // Real error? Crash.
                 console.error(err);
@@ -170,13 +180,13 @@ function tryAssignNewJob(workerIp, res, attempts) {
 
             // Success! We found a fresh slot.
             db.get(`SELECT * FROM ranges WHERE rowid = ?`, [this.lastID], (err, newRow) => {
-                assignJob(newRow, workerIp, res);
+                assignJob(newRow, workerIp, res, range.rngSource);
             });
         }
     );
 }
 
-function assignJob(row, ip, res) {
+function assignJob(row, ip, res, rngSource = 'unknown') {
     const now = Date.now();
     const timeStr = new Date(now).toLocaleTimeString('en-US', { hour12: false });
 
@@ -186,7 +196,7 @@ function assignJob(row, ip, res) {
 
     // LOGGING UPDATE: Time + Range
     console.log(`[ASSIGN] [${timeStr}] Job #${row.id} -> ${ip}`);
-    console.log(`         Range: 0x${row.start_hex} -> 0x${row.end_hex}`);
+    console.log(`         Range: 0x${row.start_hex} -> 0x${row.end_hex} (RNG: ${rngSource})`);
 
     res.json({ id: row.id, start: row.start_hex, end: row.end_hex });
 }
@@ -281,7 +291,11 @@ app.post('/release-work', (req, res) => {
     );
 });
 
-app.listen(PORT, '0.0.0.0', () => console.log(`--- ORCHESTRATOR ONLINE (Secure/Grid/Production) ---\nAllowed IP prefix: ${ALLOWED_IP_PREFIX}`));
+const rngConfig = entropySource.getConfig();
+const rngLabel = rngConfig.enabled
+    ? `Quantum QRNG (${rngConfig.apiUrl}, batch=${rngConfig.batchBytes}B, fallback=crypto)`
+    : 'Local crypto.randomBytes';
+app.listen(PORT, '0.0.0.0', () => console.log(`--- ORCHESTRATOR ONLINE (Secure/Grid/Production) ---\nAllowed IP prefix: ${ALLOWED_IP_PREFIX}\nRNG mode: ${rngLabel}`));
 
 // --- OPTIONAL PORTFOLIO STATUS PUSH ---
 // This section is intentionally isolated so it can be removed cleanly.
